@@ -2,7 +2,7 @@
 
 An automation I built for my maths tutoring practice. After every online lesson it writes the lesson record, files everything, and drafts the follow-up email to the student and parent. I read the draft, edit it if needed, and press send.
 
-It runs on Google Apps Script and the Gemini API, inside my own Google Workspace account, and is in daily use.
+It runs on Google Apps Script and the Claude API, inside my own Google Workspace account, and is in daily use.
 
 ## The problem
 
@@ -10,11 +10,11 @@ Each lesson used to end with a block of admin: write up what we covered, file th
 
 ## What it does
 
-Every ten minutes the script looks for new Google Meet transcripts. For each one it:
+Every ten minutes the script looks for new Google Meet transcripts from meetings whose title marks them as a lesson (for example "lesson", "GCSE", "IB" or "A level"). For each one it:
 
 1. **Works out which student it is** from the attendee names and the meeting title.
 2. **Reads the context**: the student's profile, my summary template and the previous lesson summary.
-3. **Asks Gemini** for two things in one structured reply: the filled-in lesson summary and the content of the follow-up email.
+3. **Asks Claude** for two things in one structured reply: the filled-in lesson summary and the content of the follow-up email.
 4. **Creates the summary** as a Google Doc.
 5. **Files everything** (summary, transcript, recording, chat, whiteboard PDF) into the student's folder for that date.
 6. **Adds a row** to my lesson tracker.
@@ -25,7 +25,7 @@ Every ten minutes the script looks for new Google Meet transcripts. For each one
 flowchart LR
     A[Meet transcript appears] --> B[Match the student]
     B --> C[Read profile, template and last summary]
-    C --> D[Gemini: summary and email content]
+    C --> D[Claude: summary and email content]
     D --> E[Summary doc]
     D --> F[Gmail draft]
     E --> G[File into student folder]
@@ -50,9 +50,9 @@ These are the choices I would point to if you asked how I think about building w
 
 **It learns how I write.** After I send an email, the script compares what the AI drafted with what I sent, and updates a short style guide. That guide and my three most recent emails go into every later prompt, so the drafts need less editing over time.
 
-**The model's output has a fixed shape.** Gemini must reply in a set JSON structure with named fields. The code builds the email from those fields, so formatting cannot drift.
+**The model's output has a fixed shape.** Claude must reply in a set JSON structure with named fields. The code builds the email from those fields, so formatting cannot drift.
 
-**It assumes things will go wrong.** Calls to Gemini retry with a longer wait each time. A lesson that fails three times stops retrying and emails me the reason. A lock prevents two runs overlapping. Processed lessons are marked, so nothing is handled twice.
+**It assumes things will go wrong.** Calls to Claude retry with a longer wait each time. A lesson that fails three times stops retrying and emails me the reason. A lock prevents two runs overlapping. Processed lessons are marked, so nothing is handled twice.
 
 **Real life is messy.** Recordings arrive an hour after transcripts, or not at all. Whiteboard PDFs get saved late with odd file names. Two students can share a first name. Each of these has a rule, and when the script cannot decide it stops and asks me.
 
@@ -71,22 +71,22 @@ All student details, folder addresses and my API key have been removed. The name
 
 ## Running it yourself
 
-You need a Google Workspace account with Google Meet transcripts switched on, and a Gemini API key.
+You need a Google Workspace account with Google Meet transcripts switched on, and a Claude API key from console.anthropic.com.
 
 1. Create a new Apps Script project and paste in `Code.gs` and `appsscript.json`.
 2. In the `CONFIG` block at the top of `Code.gs`, replace each `YOUR_...` placeholder with the ID of your own folder, document or sheet, and set `ADMIN_EMAIL`.
-3. In Project Settings, add a script property called `GEMINI_API_KEY` with your key. The key is never written in the code.
+3. In Project Settings, add a script property called `ANTHROPIC_API_KEY` with your key. The key is never written in the code.
 4. In your Students folder, create one folder per student, each with a `STUDENT PROFILE` document laid out like the example.
-5. Run `testGemini`, then `testFindLessons`, to check the setup.
+5. Run `testClaude`, then `testFindLessons`, to check the setup.
 6. Run `installTrigger` to start the ten-minute schedule.
 
 ## What I would improve next
 
-- **Tidy the stored state.** The script records each processed lesson in script properties and never clears old entries. That store has a size limit, so it needs a clean-up step.
+- **Tidy the stored state.** Processed lessons are now recorded in one JSON file in Drive rather than in script properties, but old entries are still never cleared, so it needs a clean-up step.
 - **Split the file.** One 1,100-line file was quick to build but is harder to read than it should be.
 - **Add tests for the matching rules.** Matching students and whiteboard files by name is the part most likely to surprise me, and it has no automated tests.
 - **Measure the edits.** The learning step changes the style guide but does not yet tell me whether my edits are getting smaller.
 
 ## How it was built
 
-I write, test and iterate the prompts and the code myself, using Claude Code, VS Code and Google AI Studio. Every change was tested against real lessons before I relied on it.
+I write, test and iterate the prompts and the code myself, using Claude Code and VS Code. It first ran on Gemini and moved to Claude in December 2026. Every change was tested against real lessons before I relied on it.
