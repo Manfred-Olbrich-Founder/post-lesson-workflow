@@ -6,27 +6,27 @@
  * For each new Meet transcript in Meet Recordings (subfolders included):
  *   1. Works out the student from the transcript's Attendees line + meeting title
  *   2. Reads the STUDENT PROFILE, the template and the previous lesson summary
- *   3. Asks Gemini for the filled template + the content of a parent/student email
+ *   3. Asks Claude for the filled template + the content of a parent/student email
  *   4. Creates "Lesson Summary _ Course _ Student _ DD.MM.YYYY" as a Google Doc
  *   5. Moves summary, transcript, recording and chat into
  *      Students/Name/YYYY/N. Month YYYY/DD.MM.YYYY
  *   6. Adds a tracker row, then makes a formatted Gmail draft to the student (cc parent) with
  *      the whiteboard link and any whiteboard PDF found in the lesson folder attached
- *   7. Emails the tutor a confirmation and marks the Meet email as read
+ *   7. Emails hello@ a confirmation and marks the Meet email as read
  *
  * Lessons with a transcript but no video (transcribed, not recorded) are processed after
  * WAIT_FOR_RECORDING_HOURS — or straight away with processNowWithoutVideo. If a video does turn up
  * later, it is moved into the lesson folder and you get an email with its link.
  *
  * Useful functions to run by hand:
- *   testGemini              – checks the API key
+ *   testClaude              – checks the API key
  *   testFindLessons         – dry run, changes nothing
  *   processNowWithoutVideo  – processes finished transcripts now, without waiting for a video
  *   testEmailDraft          – makes ONLY a new email draft for a lesson already processed
  *   setupWhiteboards        – creates the "Whiteboards" drop folder and logs its link
  *
  * Whiteboard PDFs: save them into the "Whiteboards" folder with any name that includes the student
- * (e.g. "Alex 04.10.2026.pdf") — they are filed into the right lesson folder and attached automatically.
+ * (e.g. "Nico 04.10.2026.pdf") — they are filed into the right lesson folder and attached automatically.
  *   installTrigger / removeTrigger
  */
 
@@ -37,7 +37,9 @@ const CONFIG = {
   TEMPLATE_DOC_ID:    'YOUR_SUMMARY_TEMPLATE_DOC_ID',                // LESSON SUMMARY TEMPLATE
   TRACKER_SHEET_ID:   'YOUR_TRACKER_SHEET_ID',
   ADMIN_EMAIL:        'you@example.com',
-  GEMINI_MODEL:       'gemini-3.8-flash',
+  CLAUDE_MODEL:       'claude-opus-5-5',
+  CLAUDE_EFFORT:      'medium',   // 'low' | 'medium' | 'high' — higher = more careful thinking, but slower
+  CLAUDE_MAX_TOKENS:  16000,
   TIMEZONE:           'Europe/London',
 
   // true  → Students/Name/2026/2. October 2026/01.10.2026
@@ -66,6 +68,10 @@ const CONFIG = {
   // Only add something here if a student joins Meet under a name that matches neither, e.g.
   //   EXTRA_ALIASES: { 'Alex Example': ['jordan'] },
   EXTRA_ALIASES: {},
+
+  // Only meetings whose title contains one of these words are treated as lessons (not case-sensitive;
+  // "A level" also matches "A-level" and "Alevel", "lesson" also matches "lessons"). Other recordings are ignored.
+  LESSON_KEYWORDS: ['lesson', 'IB', 'GCSE', 'IGCSE', 'A level', 'A levels', 'A-levels', 'Alevel', 'Alevels', 'AS level', 'AS levels', 'AS-level'],
 };
 
 const MONTHS = ['January','February','March','April','May','June','July',
@@ -94,7 +100,7 @@ function processNewLessons() {
         markDone_(lesson.transcript.getId());
         try {
           const st = identifyStudent_(lesson);
-          if (st) PropertiesService.getScriptProperties().setProperty('title_' + norm_(lesson.meetingTitle), st.folder);
+          if (st) store_().setProperty('title_' + norm_(lesson.meetingTitle), st.folder);
         } catch (e) {}
         (lesson.extraDocs || []).forEach(d => markDone_(d.getId()));
         done++;
@@ -111,7 +117,7 @@ function processNewLessons() {
 function processNowWithoutVideo() {
   FORCE_NO_RECORDING_ = true;
   processNewLessons();
-  Logger.log('Done — check your inbox for the confirmation email(s).');
+  Logger.log('Done — check hello@ for the confirmation email(s).');
 }
 
 /** Dry run: lists what the next run would do, changes nothing. */
@@ -151,7 +157,7 @@ function testEmailDraft() {
   const student = identifyStudent_(lesson);
   if (!student) throw new Error('Could not match a student for this transcript.');
   const profile = readProfile_(getStudentFolder_(student.folder));
-  const ai = runGemini_(student.folder, lesson, profile);
+  const ai = runClaude_(student.folder, lesson, profile);
   const draft = createEmailDraft_(student.folder, lesson, profile, ai, dateFolder);
   Logger.log('Draft created → To: %s  Cc: %s\nWhiteboard link: %s\nAttached: %s\nNotes: %s',
     draft.to, draft.cc || '-', draft.whiteboard || 'none', draft.attached.join(', ') || 'nothing',
@@ -174,8 +180,21 @@ function testSignature() {
 function learnNow() { learnFromSentEmails_(); Logger.log('Done — check EMAIL STYLE GUIDE in your Templates folder.'); }
 
 /** Checks your API key and model name. */
-function testGemini() {
-  Logger.log(callGemini_('Reply with JSON {"ok":"yes"}', 'ping', null));
+function testClaude() {
+  const schema = { type: 'OBJECT', properties: { ok: { type: 'STRING' } }, required: ['ok'] };
+  Logger.log(callClaude_('Reply with JSON {"ok":"yes"}', 'ping', schema));
+}
+
+/**
+ * One-off: saves your Claude API key. (This project has more than 50 script properties — one per processed
+ * lesson — so the Project Settings page can't edit them.) Paste the key between the quotes, run this,
+ * then delete the key again and save.
+ */
+function setAnthropicKey() {
+  const key = '';   // ← paste the key here, run, then empty these quotes again
+  if (!key.trim()) throw new Error('Paste your Claude API key between the quotes first.');
+  store_().setProperty('ANTHROPIC_API_KEY', key.trim());
+  Logger.log('Saved. Now remove the key from the quotes, save, and run testClaude.');
 }
 
 /** Run once to start the 10-minute schedule. */
@@ -195,19 +214,19 @@ function removeTrigger() {
 
 /** Lets a lesson be processed again (the transcript must be back in Meet Recordings). */
 function resetLesson(transcriptId) {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   ['done_', 'fail_'].forEach(k => props.deleteProperty(k + transcriptId));
 }
 
 // ───────────────────────── FIND LESSONS ─────────────────────────
 
 function findPendingLessons_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const transcripts = [], recordings = {}, chats = {};
   walkFolder_(DriveApp.getFolderById(CONFIG.SOURCE_FOLDER_ID), file => {
     const name = file.getName(), mime = file.getMimeType();
     if (isChatFile_(name)) chats[keyOf_(name)] = file;
-    else if (mime === MimeType.GOOGLE_DOCS && /(Transcript|Notes by Gemini)\s*$/i.test(name)) transcripts.push(file);
+    else if (mime === MimeType.GOOGLE_DOCS && /(Transcript|Notes by Gemini)\s*$/i.test(name) && isLessonMeeting_(name)) transcripts.push(file);
     else if (mime === 'video/mp4') recordings[keyOf_(name)] = file;
   });
 
@@ -253,7 +272,7 @@ function buildLesson_(transcript, recording, chat) {
   // Attendees: the "Attendees" line (Transcript docs), the "Invited" line (Notes by Gemini docs),
   // plus everyone who speaks in the transcript
   const att = text.match(/Attendees[ \t]*\n+[ \t]*(.+)/i) || text.match(/^[ \t]*Invited[ \t]+(\S.*)$/im);
-  // Speakers = names that start transcript lines ("Zoë Kowalczyk: …") several times.
+  // Speakers = names that start transcript lines ("Alex Example: …") several times.
   // Section headings in Gemini's notes also end in a colon, but only once — so they are ignored.
   const transcriptPart = (text.split(/=== [^=]*Transcript[^=]* ===/i)[1]) || text;
   const counts = {};
@@ -279,6 +298,15 @@ function walkFolder_(folder, fn) {
   while (files.hasNext()) fn(files.next());
   const subs = folder.getFolders();
   while (subs.hasNext()) walkFolder_(subs.next(), fn);
+}
+
+/** True if the meeting title contains one of CONFIG.LESSON_KEYWORDS (e.g. "IB Maths SL Wednesday Session"). */
+function isLessonMeeting_(name) {
+  const title = stripSuffix_(name).replace(/\s*[–—-]\s*\d{4}\/\d{2}\/\d{2}.*$/, '');
+  return CONFIG.LESSON_KEYWORDS.some(k => {
+    const pattern = String(k).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[\s-]+/g, '[\\s-]?');
+    return new RegExp('\\b' + pattern + 's?\\b', 'i').test(title);
+  });
 }
 
 function isChatFile_(name) { return /[–—-]\s*Chat[^–—-]*$/i.test(name); }
@@ -345,7 +373,7 @@ function findChatIn_(folder, base) {
  * without it is moved into that lesson's folder, and you get an email with the link.
  */
 function fileLateRecordings_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const found = {};
   walkFolder_(DriveApp.getFolderById(CONFIG.SOURCE_FOLDER_ID), f => {
     const name = f.getName();
@@ -375,7 +403,7 @@ function processLesson_(lesson) {
   const studentFolder = getStudentFolder_(student.folder);
   const profile = readProfile_(studentFolder);
 
-  const ai = runGemini_(student.folder, lesson, profile);
+  const ai = runClaude_(student.folder, lesson, profile);
 
   // Summary doc + filing
   const dateFolder = getDateFolder_(studentFolder, lesson);
@@ -392,7 +420,7 @@ function processLesson_(lesson) {
 
   // Processed without a video: if one turns up later, file it into this lesson folder
   if (!lesson.recording) {
-    PropertiesService.getScriptProperties().setProperty('late_' + keyOf_(lesson.transcript.getName()), dateFolder.getId());
+    store_().setProperty('late_' + keyOf_(lesson.transcript.getName()), dateFolder.getId());
   }
 
   // Tracker
@@ -444,7 +472,7 @@ function identifyStudent_(lesson) {
   if (tie) throw new Error('More than one student folder matches "' + lesson.attendees + '" — add an alias in CONFIG.EXTRA_ALIASES.');
   if (best) return best;
   // Last resort: the student this meeting title belonged to last time (recurring lessons keep their title)
-  const remembered = PropertiesService.getScriptProperties().getProperty('title_' + norm_(lesson.meetingTitle));
+  const remembered = store_().getProperty('title_' + norm_(lesson.meetingTitle));
   return remembered ? (getStudentList_().find(s => s.folder === remembered) || null) : null;
 }
 
@@ -571,13 +599,13 @@ function findWhiteboardLink_(lesson, profile) {
 // Each PDF is matched to a lesson by:
 //   • date  — a date in the file name (04.10.2026, 4-10-2026, 2026-10-04, 4 Oct 2026, 04.10),
 //             otherwise the day the file was saved;
-//   • student — a student's name in the file name (folder name or preferred name, e.g. "Alex").
+//   • student — a student's name in the file name (folder name or preferred name, e.g. "Nico").
 //             With no name in the file name, it goes to the only lesson that day (if there is just one).
 // Matching PDFs are moved into Students/Name/YYYY/N. Month YYYY/DD.MM.YYYY and attached to the draft.
 // A PDF saved AFTER the draft was made is added to the existing draft (if not sent yet), and you get an email.
 
 function whiteboardInbox_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const id = props.getProperty('WB_INBOX_ID');
   if (id) { try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (e) {} }
   const parent = DriveApp.getFolderById(CONFIG.STUDENTS_FOLDER_ID).getParents().next();
@@ -813,9 +841,9 @@ function createEmailDraft_(studentName, lesson, profile, ai, dateFolder) {
   GmailApp.createDraft(to, subject, plain, opts);
 
   // Remember what the AI wrote, so we can compare it with what you actually send
-  PropertiesService.getScriptProperties().setProperty('draft_' + subject, plain.slice(0, 8000));
+  store_().setProperty('draft_' + subject, plain.slice(0, 8000));
   // Files to share once this email is actually sent (see shareFilesFromSentEmails_)
-  if (shareFiles.length) PropertiesService.getScriptProperties().setProperty('share_' + subject, JSON.stringify(shareFiles));
+  if (shareFiles.length) store_().setProperty('share_' + subject, JSON.stringify(shareFiles));
 
   return { to, cc, whiteboard, attached, warnings };
 }
@@ -846,7 +874,7 @@ function htmlToText_(html) {
  * and only shares files whose link is still in the sent email.
  */
 function shareFilesFromSentEmails_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const threads = GmailApp.search('in:sent subject:"Lesson Summary" newer_than:14d', 0, 20);
   for (const th of threads) {
     for (const m of th.getMessages()) {
@@ -903,7 +931,7 @@ function shareView_(fileId, email) {
  * The style guide + your most recent sent emails are then used for every new draft.
  */
 function learnFromSentEmails_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const threads = GmailApp.search('in:sent subject:"Lesson Summary" newer_than:21d', 0, 20);
   for (const th of threads) {
     for (const m of th.getMessages()) {
@@ -945,7 +973,7 @@ function updateStyleGuide_(aiDraft, sent) {
   ].join('\n');
   const user = '=== CURRENT GUIDE ===\n' + (current || '(empty)') +
                '\n\n=== AI DRAFT ===\n' + aiDraft + '\n\n=== WHAT MANFRED SENT ===\n' + sent;
-  const out = callGemini_(system, user, {
+  const out = callClaude_(system, user, {
     type: 'OBJECT', properties: { guide: { type: 'STRING' } }, required: ['guide'],
   });
   if (!out.guide) return;
@@ -960,7 +988,7 @@ function updateStyleGuide_(aiDraft, sent) {
 }
 
 function getStyleGuideDoc_() {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const id = props.getProperty('STYLE_GUIDE_ID');
   if (id) { try { return DocumentApp.openById(id); } catch (e) { /* deleted — make a new one */ } }
   const templatesFolder = DriveApp.getFileById(CONFIG.TEMPLATE_DOC_ID).getParents().next();
@@ -974,7 +1002,7 @@ function getStyleGuideDoc_() {
 function getStyleContext_() {
   let guide = '';
   try {
-    const id = PropertiesService.getScriptProperties().getProperty('STYLE_GUIDE_ID');
+    const id = store_().getProperty('STYLE_GUIDE_ID');
     if (id) guide = DocumentApp.openById(id).getBody().getText();
   } catch (e) { /* none yet */ }
   const examples = [];
@@ -991,9 +1019,9 @@ function stripQuoted_(text) {
 }
 function normWs_(s) { return String(s).replace(/\s+/g, ' ').trim(); }
 
-// ───────────────────────── GEMINI ─────────────────────────
+// ───────────────────────── CLAUDE (lesson summary) ─────────────────────────
 
-function runGemini_(studentName, lesson, profile) {
+function runClaude_(studentName, lesson, profile) {
   const template = DocumentApp.openById(CONFIG.TEMPLATE_DOC_ID).getBody().getText();
   const previous = getPreviousSummary_(studentName, lesson.dateStr);
 
@@ -1070,39 +1098,67 @@ function runGemini_(studentName, lesson, profile) {
     required: ['summary', 'email'],
   };
 
-  const out = callGemini_(system, user, schema);
-  if (!out.summary || !out.email) throw new Error('Gemini returned an incomplete answer.');
+  const out = callClaude_(system, user, schema);
+  if (!out.summary || !out.email) throw new Error('Claude returned an incomplete answer.');
   return out;
 }
 
-function callGemini_(systemText, userText, schema) {
-  const key = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
-  if (!key) throw new Error('GEMINI_API_KEY is missing: Project Settings → Script properties.');
-
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + CONFIG.GEMINI_MODEL + ':generateContent';
-  const gen = { temperature: 0.3, responseMimeType: 'application/json' };
-  if (schema) gen.responseSchema = schema;
+/**
+ * Calls the Claude Messages API and returns the parsed JSON object.
+ * `content` is a string, or an array of Claude content blocks (text / document / image).
+ * `schema` is a JSON Schema; Claude's structured outputs guarantee the reply matches it.
+ */
+function callClaude_(systemText, content, schema) {
+  const key = store_().getProperty('ANTHROPIC_API_KEY');
+  if (!key) throw new Error('ANTHROPIC_API_KEY is missing: Project Settings → Script properties.');
+  const url = 'https://api.anthropic.com/v1/messages';
+  const output = { effort: CONFIG.CLAUDE_EFFORT };
+  if (schema) output.format = { type: 'json_schema', schema: toJsonSchema_(schema) };
   const payload = {
-    systemInstruction: { parts: [{ text: systemText }] },
-    contents: [{ role: 'user', parts: [{ text: userText }] }],
-    generationConfig: gen,
+    model: CONFIG.CLAUDE_MODEL,
+    max_tokens: CONFIG.CLAUDE_MAX_TOKENS,
+    system: systemText,
+    messages: [{ role: 'user', content: content }],
+    output_config: output,
+    fallbacks: 'default',          // if Claude's safety filter wrongly declines, the API retries on a suitable model
   };
-
   for (let attempt = 1; attempt <= 3; attempt++) {
     const res = UrlFetchApp.fetch(url, {
       method: 'post', contentType: 'application/json',
-      headers: { 'x-goog-api-key': key },
+      headers: {
+        'x-api-key': key,
+        'anthropic-version': '2026-10-21',
+        'anthropic-beta': 'server-side-fallback-2026-07-01',
+      },
       payload: JSON.stringify(payload), muteHttpExceptions: true,
     });
     const code = res.getResponseCode(), body = res.getContentText();
     if (code === 200) {
-      const parts = ((((JSON.parse(body).candidates || [])[0]) || {}).content || {}).parts;
-      if (!parts || !parts[0]) throw new Error('Gemini gave no content: ' + body.slice(0, 500));
-      return JSON.parse(parts[0].text);
+      const msg = JSON.parse(body);
+      if (msg.stop_reason === 'refusal') throw new Error('Claude declined this request: ' + body.slice(0, 500));
+      if (msg.stop_reason === 'max_tokens') throw new Error('Claude ran out of space (raise CLAUDE_MAX_TOKENS).');
+      const text = (msg.content || []).filter(b => b.type === 'text').map(b => b.text).join('');   // skips thinking blocks
+      if (!text) throw new Error('Claude gave no content: ' + body.slice(0, 500));
+      return JSON.parse(text);
     }
+    // 429 = rate limited, 529 = overloaded, other 5xx = temporary server error → wait and retry
     if ((code === 429 || code >= 500) && attempt < 3) { Utilities.sleep(15000 * attempt); continue; }
-    throw new Error('Gemini API error ' + code + ': ' + body.slice(0, 800));
+    throw new Error('Claude API error ' + code + ': ' + body.slice(0, 800));
   }
+}
+
+/** Turns the schemas written in this script ({type: 'OBJECT', …}) into standard JSON Schema for Claude. */
+function toJsonSchema_(s) {
+  if (!s || typeof s !== 'object') return s;
+  const out = {};
+  Object.keys(s).forEach(k => {
+    if (k === 'type') out.type = String(s.type).toLowerCase();
+    else if (k === 'properties') { out.properties = {}; Object.keys(s.properties).forEach(p => { out.properties[p] = toJsonSchema_(s.properties[p]); }); }
+    else if (k === 'items') out.items = toJsonSchema_(s.items);
+    else out[k] = s[k];
+  });
+  if (out.type === 'object') out.additionalProperties = false;
+  return out;
 }
 
 // ───────────────────────── DOC FORMATTING ─────────────────────────
@@ -1133,14 +1189,72 @@ function writeSummaryDoc_(doc, text) {
 
 // ───────────────────────── STATE + ERRORS ─────────────────────────
 
+// Per-lesson bookkeeping (lessons done / failed, drafts to learn from, files to share, late recordings,
+// remembered meeting titles) is kept in ONE JSON file in your Templates folder instead of one script
+// property each — Apps Script's Settings page stops letting you edit properties once there are more than 50.
+// Settings such as ANTHROPIC_API_KEY stay in Script properties as normal.
+const STATE_PREFIXES_ = ['done_', 'fail_', 'title_', 'late_', 'draft_', 'share_', 'learned_'];
+let STATE_ = null;
+
+/** Works like PropertiesService.getScriptProperties(), but per-lesson keys go to the state file. */
+function store_() {
+  const props = PropertiesService.getScriptProperties();
+  const isState = k => STATE_PREFIXES_.some(p => String(k).indexOf(p) === 0);
+  return {
+    getProperty: k => isState(k) ? (loadState_()[k] ?? null) : props.getProperty(k),
+    setProperty: (k, v) => { if (isState(k)) saveState_(st => { st[k] = String(v); }); else props.setProperty(k, v); },
+    deleteProperty: k => { if (isState(k)) saveState_(st => { delete st[k]; }); else props.deleteProperty(k); },
+  };
+}
+
+/** The state file. Created on first use, moving the old per-lesson script properties into it. */
+function stateFile_() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('STATE_FILE_ID');
+  if (id) {
+    let f = null;
+    try { f = DriveApp.getFileById(id); } catch (e) {}
+    if (!f || f.isTrashed()) throw new Error('The state file (' + id + ') is missing or in the bin. Restore it from the Drive bin — ' +
+      'without it every old lesson would be processed again.');
+    return f;
+  }
+  const folder = DriveApp.getFileById(CONFIG.TEMPLATE_DOC_ID).getParents().next();
+  const old = props.getProperties(), state = {};
+  Object.keys(old).forEach(k => { if (STATE_PREFIXES_.some(p => k.indexOf(p) === 0)) state[k] = old[k]; });
+  const f = folder.createFile('Lesson Summaries – state (do not edit).json', JSON.stringify(state), 'application/json');
+  props.setProperty('STATE_FILE_ID', f.getId());
+  Object.keys(state).forEach(k => props.deleteProperty(k));
+  console.log('Moved ' + Object.keys(state).length + ' per-lesson entries from Script properties into ' + f.getUrl());
+  return f;
+}
+
+function loadState_() {
+  if (!STATE_) STATE_ = JSON.parse(stateFile_().getBlob().getDataAsString() || '{}');
+  return STATE_;
+}
+
+function saveState_(change) {
+  const f = stateFile_();
+  STATE_ = JSON.parse(f.getBlob().getDataAsString() || '{}');   // re-read first so two runs don't overwrite each other
+  change(STATE_);
+  f.setContent(JSON.stringify(STATE_));
+}
+
+/** Run once by hand (or it happens on the next scheduled run): moves the per-lesson properties into the state file. */
+function migrateState() {
+  const f = stateFile_();
+  Logger.log('State file: ' + f.getUrl() + ' — ' + Object.keys(loadState_()).length + ' entries. ' +
+             'Script properties left: ' + Object.keys(PropertiesService.getScriptProperties().getProperties()).length);
+}
+
 function markDone_(id) {
-  const p = PropertiesService.getScriptProperties();
+  const p = store_();
   p.setProperty('done_' + id, new Date().toISOString());
   p.deleteProperty('fail_' + id);
 }
 
 function handleFailure_(lesson, err) {
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const id = lesson.transcript.getId();
   const fails = Number(props.getProperty('fail_' + id) || 0) + 1;
   props.setProperty('fail_' + id, String(fails));
